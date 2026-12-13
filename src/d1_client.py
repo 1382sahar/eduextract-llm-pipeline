@@ -10,7 +10,7 @@ logger = logging.getLogger(__name__)
 class D1PipelineClient:
     """
     Lightweight HTTP client connecting GitHub Actions Python layers (Layer 1-4)
-    to the Cloudflare Worker + D1 SQLite database using X-Pipeline-Secret auth.
+    to the Cloudflare Worker + D1 SQLite database & Workers AI using X-Pipeline-Secret auth.
     """
 
     def __init__(
@@ -26,7 +26,7 @@ class D1PipelineClient:
             or "https://eduextract-chat.ssa210819.workers.dev"
         ).strip().rstrip("/")
 
-        for suffix in ("/api/chat", "/api/videos", "/embed", "/health"):
+        for suffix in ("/api/chat", "/api/videos", "/api/pipeline/llm", "/embed", "/health"):
             if raw_url.endswith(suffix):
                 raw_url = raw_url[: -len(suffix)]
 
@@ -42,11 +42,12 @@ class D1PipelineClient:
         self.session.headers.update({
             "X-Pipeline-Secret": self.secret,
             "Content-Type": "application/json",
-            "User-Agent": "EduExtract-GitHub-Actions/3.0",
+            "User-Agent": "EduExtract-GitHub-Actions/3.8",
         })
 
     def _request(self, method: str, path: str, **kwargs) -> Dict[str, Any]:
         url = f"{self.base_url}{path}"
+        req_timeout = kwargs.pop("timeout", self.timeout)
         last_err: Optional[Exception] = None
 
         for attempt in range(1, self.max_retries + 1):
@@ -54,7 +55,7 @@ class D1PipelineClient:
                 resp = self.session.request(
                     method=method,
                     url=url,
-                    timeout=self.timeout,
+                    timeout=req_timeout,
                     **kwargs,
                 )
                 if resp.status_code in (429, 500, 502, 503, 504) and attempt < self.max_retries:
@@ -126,3 +127,34 @@ class D1PipelineClient:
         for i in range(0, len(vectors), batch_size):
             batch = vectors[i : i + batch_size]
             self._request("POST", "/api/pipeline/vectors/upsert", json={"vectors": batch})
+
+    def call_edge_llm(
+        self,
+        prompt: str = "",
+        system_prompt: str = "",
+        messages: Optional[List[Dict[str, str]]] = None,
+        model: Optional[str] = None,
+        temperature: float = 0.2,
+        max_tokens: int = 2048,
+        json_mode: bool = False,
+        timeout: int = 90,
+    ) -> Dict[str, Any]:
+        """
+        Calls Cloudflare Worker's /api/pipeline/llm endpoint (Workers AI GPU + Gemini fallback).
+        """
+        payload: Dict[str, Any] = {
+            "system_prompt": system_prompt,
+            "prompt": prompt,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+            "json_mode": json_mode,
+        }
+        if messages:
+            payload["messages"] = messages
+        if model:
+            payload["model"] = model
+
+        data = self._request("POST", "/api/pipeline/llm", json=payload, timeout=timeout)
+        if not data.get("ok") or not data.get("text"):
+            raise RuntimeError(f"Edge LLM returned invalid response: {data.get('error') or data}")
+        return data
